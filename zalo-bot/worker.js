@@ -463,6 +463,27 @@ function promoMessage(text) {
   return `🔥 ${SHOP.name.toUpperCase()} KHUYẾN MÃI\n\n${text}\n\n📞 ${SHOP.phone} | ${SHOP.address}\n(Nhắn "huy km" để ngừng nhận tin khuyến mãi)`;
 }
 
+// Ghi tạm 20 tin gần nhất bot nhận (tin riêng chỉ ghi loại, tin nhóm ghi đủ) để kiểm tra nhóm Zalo; xem ở /dbg?k=...
+async function logUpdate(env, update) {
+  if (!env.DB) return;
+  try {
+    const m = update && update.message;
+    const priv = m && m.chat && /private/i.test(String(m.chat.chat_type || m.chat.type || ''));
+    const item = { t: new Date().toISOString(), u: priv ? { event_name: update.event_name, chat_type: m.chat.chat_type || m.chat.type } : update };
+    const list = (await env.DB.get('dbg', 'json')) || [];
+    list.unshift(item);
+    await env.DB.put('dbg', JSON.stringify(list.slice(0, 20)), { expirationTtl: 7 * 86400 });
+  } catch (e) {
+    console.error('logUpdate', e);
+  }
+}
+
+async function sha256Hex(s) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+const DBG_HASH = '14da0093f72cd15d2f65dc3b848e126c907baead741776a431bbd47a0dc705b2';
+
 // Cloudflare chặn webhook của Zalo trên tên miền workers.dev, nên mỗi phút bot tự lấy tin mới (getUpdates).
 // Mỗi lần gọi trả về 1 tin; Zalo giữ kết nối tối đa 10 giây nếu chưa có tin. Trả về số lệnh gọi ra ngoài đã dùng.
 async function pollUpdates(env, budget) {
@@ -474,7 +495,8 @@ async function pollUpdates(env, budget) {
     used++;
     if (r && r.ok && r.result) {
       used += 4; // tối đa: phiếu bảo hành + voucher + báo 2 người quản trị
-      await onUpdate(env, r.result).catch((e) => console.error(e));
+      await logUpdate(env, r.result);
+      await onUpdate(env, r.result).catch((e) => logUpdate(env, { error: String(e && e.stack || e) }));
     } else if (Date.now() - started < 8000) {
       // Lỗi trả về ngay (không phải hết giờ chờ): dừng, tránh gọi dồn dập
       console.log('getUpdates', JSON.stringify(r));
@@ -1347,7 +1369,9 @@ async function onGroup(env, msg, text) {
     return send(env, chatId, handleText(q, { name, chatId }, promo).reply);
   }
   const answer = await askAi(env, q, name);
-  return send(env, chatId, answer || 'Dạ em chưa trả lời được câu này, thầy Cường sẽ phản hồi sau ạ.');
+  const sent = await send(env, chatId, answer || 'Dạ em chưa trả lời được câu này, thầy Cường sẽ phản hồi sau ạ.');
+  await logUpdate(env, { group: chatId, ai: !!answer, sent });
+  return sent;
 }
 
 async function onUpdate(env, update) {
@@ -1789,6 +1813,10 @@ load();
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    if (url.pathname === '/dbg' && env.DB && (await sha256Hex(url.searchParams.get('k') || '')) === DBG_HASH) {
+      return json((await env.DB.get('dbg', 'json')) || []);
+    }
 
     if (url.pathname === '/webhook' && request.method === 'POST') {
       // Zalo gửi 1 yêu cầu kiểm tra không kèm secret khi setWebhook: trả 200 để qua kiểm tra, nhưng không xử lý
