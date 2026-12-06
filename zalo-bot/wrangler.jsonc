@@ -12,6 +12,8 @@
   "kv_namespaces": [
     { "binding": "DB", "id": "f7379768c63b44348694779fb32824d4" }
   ],
+  // Workers AI miễn phí: bot trả lời câu hỏi trong nhóm Zalo (xem onGroup trong worker.js)
+  "ai": { "binding": "AI" },
   "triggers": {
     "crons": ["* * * * *"]
   },

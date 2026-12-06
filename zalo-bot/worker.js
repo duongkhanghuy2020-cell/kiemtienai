@@ -1278,6 +1278,78 @@ async function notifyOwner(env, text) {
   return first;
 }
 
+// --- Nhóm chat Zalo: thêm bot vào nhóm, bot chỉ trả lời khi được gọi ---
+// Gọi bằng: "bot ...", "@bot ...", "trợ lý ...", "hỏi bot ..." hoặc nhắc tên "Khang Huy Apple".
+// Nhóm không được lưu vào danh sách khách, nên không nhận khuyến mãi/nhắc lịch tự động.
+// AI: có ANTHROPIC_API_KEY (Secret) thì dùng Claude; không có thì dùng Workers AI miễn phí của Cloudflare (binding AI).
+const GROUP_CALL = /^(bot|tro ly|tro li|hoi bot)( |$)/;
+const GROUP_PREFIX = /^\s*[@/]?\s*(bot khang huy apple|bot|trợ lý|trợ lí|tro ly|tro li|hỏi bot|hoi bot)(\s+(ơi|oi))?[\s,.:!?-]*/i;
+const GROUP_LIMIT = 40; // tối đa số câu trả lời mỗi nhóm mỗi giờ, tránh tốn lượt và làm phiền
+
+function isGroup(chat) {
+  return /group/i.test(String(chat.chat_type || chat.type || ''));
+}
+
+const AI_SYSTEM =
+  `Bạn là trợ lý AI trong nhóm Zalo của thầy Dương Thanh Cường: giáo viên Giáo dục thể chất THCS và chủ tiệm ${SHOP.name} ` +
+  `(bán, sửa iPhone, iPad; ${SHOP.address}; giờ mở cửa ${SHOP.hours}; điện thoại ${SHOP.phone}).\n` +
+  'Quy tắc:\n' +
+  '- Trả lời tiếng Việt, lễ phép, mở đầu bằng "Dạ", ngắn gọn (tối đa 5 câu), chỉ trả lời đúng điều được hỏi.\n' +
+  '- Không bịa giá, khuyến mãi, lịch học, điểm số hay cam kết thay thầy hoặc tiệm. Không chắc thì nói thầy Cường sẽ trả lời sau.\n' +
+  '- Câu hỏi học tập, thể dục thể thao, sức khỏe học sinh: giải thích dễ hiểu, an toàn, phù hợp học sinh THCS.\n' +
+  '- Không nêu thông tin cá nhân của ai. Không dùng định dạng markdown (Zalo không hiển thị).';
+
+async function askAi(env, question, name) {
+  const user = (name ? `${name} hỏi: ` : '') + question;
+  try {
+    if (env.ANTHROPIC_API_KEY) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body: JSON.stringify({ model: env.AI_MODEL || 'claude-haiku-5-5', max_tokens: 500, system: AI_SYSTEM, messages: [{ role: 'user', content: user }] }),
+      });
+      const j = await r.json();
+      const out = j && j.content && j.content.map((c) => c.text || '').join('').trim();
+      if (out) return out;
+      console.log('claude', JSON.stringify(j).slice(0, 300));
+    }
+    if (env.AI) {
+      const j = await env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {
+        messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: user }],
+        max_tokens: 500,
+      });
+      const out = j && String(j.response || '').trim();
+      if (out) return out;
+    }
+  } catch (e) {
+    console.error('askAi', e);
+  }
+  return null;
+}
+
+async function onGroup(env, msg, text) {
+  const chatId = String(msg.chat.id);
+  const name = msg.from && msg.from.display_name;
+  const t = norm(text);
+  if (!text || !(GROUP_CALL.test(t) || t.includes('khang huy apple'))) return;
+  const q = text.replace(GROUP_PREFIX, '').trim();
+  if (!q) return send(env, chatId, 'Dạ em là trợ lý AI của thầy Cường ạ. Anh/chị gọi "bot" kèm câu hỏi, VD: "bot giá thay pin 13 pro max", em trả lời ngay ạ.');
+  if (env.DB) {
+    const key = `gq:${chatId}:${Math.floor(Date.now() / 3600000)}`;
+    const n = Number(await env.DB.get(key)) || 0;
+    if (n >= GROUP_LIMIT) return;
+    await env.DB.put(key, String(n + 1), { expirationTtl: 7200 });
+  }
+  // Hỏi giá máy/sửa máy/khuyến mãi: dùng bảng giá thật của tiệm, không để AI đoán giá
+  const qt = norm(q);
+  if (findDevice(qt) || PROMO_WORDS.test(qt) || SALE_WORDS.test(qt)) {
+    const promo = env.DB ? await env.DB.get('promo') : null;
+    return send(env, chatId, handleText(q, { name, chatId }, promo).reply);
+  }
+  const answer = await askAi(env, q, name);
+  return send(env, chatId, answer || 'Dạ em chưa trả lời được câu này, thầy Cường sẽ phản hồi sau ạ.');
+}
+
 async function onUpdate(env, update) {
   const msg = update.message;
   if (!msg || !msg.chat) return;
@@ -1286,6 +1358,8 @@ async function onUpdate(env, update) {
   const text = (msg.text || '').trim();
 
   if (text === '/id') return send(env, chatId, `Chat id của bạn: ${chatId}`);
+
+  if (isGroup(msg.chat)) return onGroup(env, msg, text);
 
   if ((await adminIds(env)).includes(chatId)) return onOwner(env, chatId, text);
 
