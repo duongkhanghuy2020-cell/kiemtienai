@@ -1023,13 +1023,43 @@ async function onSlip(env, chatId, { text, image }) {
     const seen = o ? `Em đọc được: ${[o.ten, o.sdt, o.may, o.noidung, o.imei].filter(Boolean).join(' | ') || '(trống)'}\n` : '';
     return reply(`❌ Em chưa đọc rõ ${o && o.may ? 'SĐT khách' : 'SĐT khách hoặc tên máy'} trên phiếu.\n${seen}Thầy chụp rõ hơn, hoặc gõ: /giao Tên khách 0909123456 iPhone 13 thay pin 6t`);
   }
-  await reply(`📄 Em đọc phiếu: ${cmd.replace(/^\/giao /, '')}`);
-  return onOwner(env, chatId, cmd);
+  // Chữ viết tay dễ đọc sai nên chưa gửi khách: thầy xem lại, nhắn OK mới gửi
+  await env.DB.put(`sl:${chatId}`, cmd, { expirationTtl: 86400 });
+  const imei = String(o.imei || '').replace(/\D/g, '');
+  const warn = imei && !luhnOk(imei) ? ' ⚠️ (có thể đọc sai, thầy xem kỹ)' : '';
+  const buy = /mua|ban|bán/i.test(String(o.loai || ''));
+  return reply(
+    `📄 Em đọc phiếu ${buy ? 'MUA MÁY' : 'SỬA MÁY'}:\n` +
+    `• Khách: ${o.ten || '(không rõ)'}\n• SĐT: ${cmd.match(/(?<!\d)0\d{9}(?!\d)/)[0]}\n• Máy: ${o.may}\n• IMEI: ${imei || '(không rõ)'}${warn}\n` +
+    (buy ? '' : `• Nội dung: ${o.noidung || '(không rõ)'}\n`) +
+    `• Bảo hành: ${+o.thang ? `${Math.round(+o.thang)} tháng` : `(không rõ, tính ${WARRANTY_MONTHS} tháng)`}\n\n` +
+    `✅ Đúng thì thầy nhắn OK, em gửi phiếu cho khách.\n✏️ Sai thì thầy chép lệnh dưới đây, sửa chỗ sai rồi gửi lại:`
+  ).then(() => reply(cmd));
+}
+
+// IMEI hợp lệ theo thuật toán Luhn
+function luhnOk(n) {
+  if (!/^\d{15}$/.test(n)) return false;
+  let sum = 0;
+  for (let i = 0; i < 15; i++) {
+    let d = +n[14 - i];
+    if (i % 2) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
+    sum += d;
+  }
+  return sum % 10 === 0;
 }
 
 async function onOwner(env, chatId, text, msg) {
   const reply = (s) => send(env, chatId, s);
   // Thầy gửi ảnh phiếu (chú thích nếu có thì đọc kèm)
+  // Thầy nhắn OK sau khi xem phiếu bot đọc => gửi phiếu cho khách
+  if (env.DB && /^(ok|oke|okay|oki|dung|dung roi|gui|gui di|gui khach)$/.test(norm(text || ''))) {
+    const cmd = await env.DB.get(`sl:${chatId}`);
+    if (cmd) {
+      await env.DB.delete(`sl:${chatId}`);
+      return onOwner(env, chatId, cmd);
+    }
+  }
   const img = imageUrl(msg);
   if (img) return onSlip(env, chatId, { text: (msg.caption || text || '').trim(), image: img });
   // Thầy gửi phiếu bằng chữ, không gõ lệnh: có SĐT khách + tên máy => coi như /giao
