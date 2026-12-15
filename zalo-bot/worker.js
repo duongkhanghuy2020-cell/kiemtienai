@@ -935,7 +935,9 @@ function imageUrl(msg) {
 // Đọc phiếu bằng AI: Claude nếu có ANTHROPIC_API_KEY, không thì Workers AI. Trả về object như SLIP_PROMPT hoặc null.
 async function readSlip(env, { text, image }) {
   let img = null;
-  if (image) {
+  const du = image && String(image).match(/^data:(image\/[\w+.-]+);base64,(.+)$/);
+  if (du) img = { type: du[1], data: du[2] };
+  else if (image) {
     const res = await fetch(image);
     if (!res.ok) throw new Error(`Không tải được ảnh (${res.status})`);
     const type = (res.headers.get('content-type') || 'image/jpeg').split(';')[0];
