@@ -1136,9 +1136,10 @@ async function oaTag(env, chatId, tags) {
   if (!token) return [];
   const done = [];
   for (const tag of fresh) {
+    // Phải ghi charset=utf-8, nếu không Zalo đọc sai chữ có dấu và báo "tag_name contains special character"
     const res = await fetch(`${OA_API}/v2.0/oa/tag/tagfollower`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(await oaHeaders(env, token)) },
+      headers: { 'Content-Type': 'application/json; charset=utf-8', ...(await oaHeaders(env, token)) },
       body: JSON.stringify({ user_id: String(chatId).slice(3), tag_name: tag }),
     });
     const j = await res.json().catch(() => ({ error: res.status }));
