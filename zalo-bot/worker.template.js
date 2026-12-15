@@ -1629,6 +1629,20 @@ async function onAdminApi(request, env) {
       return json({ ok: j.error === 0, error: j.error, message: j.message, count: Array.isArray(j.data) ? j.data.length : 0,
         last: (await env.DB.get('oa:last')) || '' });
     }
+    case 'oaTagBackfill': {
+      // Gắn nhãn Đã sửa máy / Đã mua máy cho khách OA cũ đã có phiếu bảo hành
+      let cursor, n = 0;
+      do {
+        const page = await env.DB.list({ prefix: 'c:oa:', cursor });
+        for (const k of page.keys) {
+          const id = k.name.slice(2);
+          const cards = await getCards(env, id);
+          if (cards.length) n += (await oaTag(env, id, cards.map((r) => (isPurchase(r.m) ? 'Đã mua máy' : 'Đã sửa máy')))).length;
+        }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      return json({ ok: true, tagged: n });
+    }
     case 'oaTagTest': {
       // Thử gắn 1 nhãn cho 1 khách OA: { uid, tag }
       const uid = String(d.uid || '').trim();
