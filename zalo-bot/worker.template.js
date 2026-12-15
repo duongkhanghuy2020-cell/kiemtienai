@@ -1633,10 +1633,12 @@ async function onAdminApi(request, env) {
       const uid = String(d.uid || '').trim();
       if (!uid) return json({ ok: false, error: 'Thiếu uid' }, 400);
       const token = await oaToken(env);
+      const raw = JSON.stringify({ user_id: uid, tag_name: String(d.tag || 'Mới') });
+      const body = d.esc ? raw.replace(/[\u0080-￿]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')) : raw;
       const res = await fetch(`${OA_API}/v2.0/oa/tag/tagfollower`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(await oaHeaders(env, token)) },
-        body: JSON.stringify({ user_id: uid, tag_name: String(d.tag || 'Mới') }),
+        headers: { 'Content-Type': d.cs ? 'application/json; charset=utf-8' : 'application/json', ...(await oaHeaders(env, token)) },
+        body,
       });
       return json(await res.json().catch(() => ({ error: res.status })));
     }
