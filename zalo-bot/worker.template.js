@@ -719,6 +719,7 @@ async function deliverPending(env, chatId, name, phone) {
   await env.DB.delete(`p:${phone}`);
   const s = await addStamp(env, chatId, name);
   await send(env, chatId, warrantyCard(r, s));
+  await oaTag(env, chatId, cardTags(r, s)).catch((e) => console.error(e));
   if (s.voucher) await send(env, chatId, voucherMessage(s.voucher));
   await notifyOwner(env, `🛡️ Khách ${name || ''} (${phone}) đã nhận phiếu bảo hành điện tử: ${r.m}.\nMã khách: ${chatId}`);
   return true;
@@ -1026,6 +1027,7 @@ async function onOwner(env, chatId, text) {
     const r = await registerWarranty(env, id, custName, job.m, job.mo);
     const s = await addStamp(env, id, custName);
     const sent = await send(env, id, warrantyCard(r, s));
+    await oaTag(env, id, cardTags(r, s)).catch((e) => console.error(e));
     if (sent && sent.ok && s.voucher) await send(env, id, voucherMessage(s.voucher));
     const pts = s.voucher ? `đủ ${STAMPS_NEEDED}, đã tặng voucher ${s.voucher}` : `${s.p}/${STAMPS_NEEDED}${s.skipped ? ' (không cộng: đã cộng trong 7 ngày qua)' : ''}`;
     return reply(sent && sent.ok
@@ -1121,6 +1123,46 @@ async function sendOa(env, userId, text) {
   return { ok: j.error === 0, ...j };
 }
 
+// Gắn nhãn cho khách OA (OA Manager > Quản lý nhãn), học cách chuỗi lớn chia nhóm khách theo nhu cầu và giai đoạn mua.
+// Nhãn đã tạo sẵn trong OA: Mới / Tiềm năng / VIP; Hỏi giá sửa / Hỏi mua máy / Lên đời máy / Bán máy cũ; Đã sửa máy / Đã mua máy.
+// Mỗi nhãn chỉ gắn 1 lần: nhớ ở c:<id>.tg để không gọi API lặp lại.
+async function oaTag(env, chatId, tags) {
+  if (!env.DB || !isOa(chatId) || !tags.length) return [];
+  const { metadata: c } = await env.DB.getWithMetadata(`c:${chatId}`);
+  const had = (c && c.tg) || [];
+  const fresh = [...new Set(tags)].filter((x) => !had.includes(x));
+  if (!fresh.length) return [];
+  const token = await oaToken(env);
+  if (!token) return [];
+  const done = [];
+  for (const tag of fresh) {
+    const res = await fetch(`${OA_API}/v2.0/oa/tag/tagfollower`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(await oaHeaders(env, token)) },
+      body: JSON.stringify({ user_id: String(chatId).slice(3), tag_name: tag }),
+    });
+    const j = await res.json().catch(() => ({ error: res.status }));
+    if (j.error) console.log('oa tag', tag, JSON.stringify(j));
+    else done.push(tag);
+  }
+  if (done.length && c) await env.DB.put(`c:${chatId}`, '', { metadata: { ...c, tg: [...had, ...done] } });
+  return done;
+}
+
+// Nhãn theo câu khách hỏi: dựa vào loại tin báo thầy (💰 hỏi mua, 🔄 đổi/bán máy) và việc sửa nhắc tới
+function tagsFor(t, notify, isNew) {
+  const tags = isNew ? ['Mới'] : [];
+  if (notify && notify.startsWith('🔄')) tags.push(/muốn bán/.test(notify) ? 'Bán máy cũ' : 'Lên đời máy', 'Tiềm năng');
+  else if (notify && notify.startsWith('💰')) tags.push('Hỏi mua máy', 'Tiềm năng');
+  else if (findService(t)) tags.push('Hỏi giá sửa');
+  return tags;
+}
+
+// Nhãn sau khi ghi phiếu bảo hành: đã sửa / đã mua, đủ điểm thì thành VIP
+function cardTags(r, s) {
+  return [isPurchase(r.m) ? 'Đã mua máy' : 'Đã sửa máy', ...(s && s.voucher ? ['VIP'] : [])];
+}
+
 // Mỗi phút lấy 10 tin gần nhất của OA, xử lý tin mới (cũ trước, mới sau). Trả về số lệnh gọi ra ngoài đã dùng.
 // Tin khách gửi (src 1) => trả lời như bot. Tin OA gửi (src 0) bắt đầu "/giao" hoặc "/bh" => ghi phiếu bảo hành cho khách đó.
 async function pollOa(env, budget) {
@@ -1189,6 +1231,7 @@ async function onOaMessage(env, { fromUser, uid, name, text }) {
   const r = await registerWarranty(env, id, name, job.m, job.mo);
   const s = await addStamp(env, id, name);
   await send(env, id, warrantyCard(r, s));
+  await oaTag(env, id, cardTags(r, s)).catch((e) => console.error(e));
   return true;
 }
 
@@ -1442,6 +1485,7 @@ async function onUpdate(env, update) {
     const r = await registerWarranty(env, chatId, sender.name, dev && dev !== 'iPad' ? dev : rest);
     const s = await addStamp(env, chatId, sender.name);
     await send(env, chatId, warrantyCard(r, s));
+    await oaTag(env, chatId, cardTags(r, s)).catch((e) => console.error(e));
     if (s.voucher) await send(env, chatId, voucherMessage(s.voucher));
     const pts = s.voucher ? `đủ ${STAMPS_NEEDED}, đã tặng voucher ${s.voucher}` : `${s.p}/${STAMPS_NEEDED}`;
     await notifyOwner(env,
@@ -1465,6 +1509,7 @@ async function onUpdate(env, update) {
     const thanks = env.DB && !known && !reply.includes('xin chào') ? `Dạ ${SHOP.name} cảm ơn anh/chị${sender.name ? ' ' + sender.name : ''} đã liên hệ ạ!\n\n` : '';
     await send(env, chatId, thanks + reply);
     if (notify) await notifyOwner(env, notify);
+    await oaTag(env, chatId, tagsFor(t, notify, !known)).catch((e) => console.error(e));
     return;
   }
 
@@ -1582,6 +1627,18 @@ async function onAdminApi(request, env) {
       const j = await r.json().catch(() => ({ error: r.status }));
       return json({ ok: j.error === 0, error: j.error, message: j.message, count: Array.isArray(j.data) ? j.data.length : 0,
         last: (await env.DB.get('oa:last')) || '' });
+    }
+    case 'oaTagTest': {
+      // Thử gắn 1 nhãn cho 1 khách OA: { uid, tag }
+      const uid = String(d.uid || '').trim();
+      if (!uid) return json({ ok: false, error: 'Thiếu uid' }, 400);
+      const token = await oaToken(env);
+      const res = await fetch(`${OA_API}/v2.0/oa/tag/tagfollower`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(await oaHeaders(env, token)) },
+        body: JSON.stringify({ user_id: uid, tag_name: String(d.tag || 'Mới') }),
+      });
+      return json(await res.json().catch(() => ({ error: res.status })));
     }
     case 'oaOff': {
       const o = (await env.DB.get('oa', 'json')) || {};
