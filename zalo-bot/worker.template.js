@@ -912,10 +912,15 @@ const OWNER_HELP =
 
 // --- Thầy gửi phiếu mua/sửa máy (ảnh chụp phiếu, hoặc tin chữ) => bot tự đọc, soạn phiếu bảo hành gửi khách ---
 const SLIP_PROMPT =
-  'Đây là phiếu mua máy hoặc phiếu sửa máy (có thể viết tay) của tiệm điện thoại Khang Huy Apple. ' +
-  'Đọc phiếu và chỉ trả về 1 JSON, không viết gì thêm:\n' +
-  '{"loai":"mua" hoặc "sua","ten":"tên khách","sdt":"SĐT khách","may":"tên máy, VD iPhone 15 Pro Max 256GB","imei":"IMEI 15 số","noidung":"việc đã sửa, VD Thay pin (để rỗng nếu là phiếu mua)","thang":số tháng bảo hành}\n' +
-  'Mục nào không có hoặc không đọc rõ thì để rỗng ("" hoặc 0), không tự đoán. Bỏ qua SĐT của tiệm: 0981308308, 0909067474.';
+  'Ảnh chụp phiếu mua máy hoặc phiếu sửa máy của tiệm Khang Huy Apple, chữ viết tay trên các dòng chấm. ' +
+  'Mẫu phiếu in sẵn có các ô: KHÁCH HÀNG (tên khách), SĐT, SẢN PHẨM (tên máy, dung lượng, màu), PIN (%), PHỤ KIỆN, IMEI, BẢO HÀNH ... THÁNG, NGÀY MUA, TRỊ GIÁ, GHI CHÚ. ' +
+  'Phần in sẵn phía dưới (chính sách bảo hành, số tài khoản) và SĐT in sẵn của tiệm thì bỏ qua.\n' +
+  'Lưu ý chữ viết tắt: "Ip" hoặc "IP" là iPhone, "Ip17 pro max" là iPhone 17 Pro Max (không phải iPhone 7), "prm"/"pm" là Pro Max, "gb" là dung lượng. ' +
+  'IMEI có đúng 15 chữ số, đọc từng số thật kỹ. Tên khách là tiếng Việt có dấu.\n' +
+  'Chỉ trả về 1 JSON, không viết gì thêm:\n' +
+  '{"loai":"mua" hoặc "sua","ten":"tên khách","sdt":"SĐT khách","may":"tên máy + dung lượng, VD iPhone 17 Pro Max 256GB","imei":"15 số","noidung":"việc đã sửa, VD Thay pin (rỗng nếu là phiếu mua)","thang":số tháng bảo hành}\n' +
+  'Phiếu có ô NGÀY MUA hoặc TRỊ GIÁ máy là phiếu mua. Mục nào không có hoặc không đọc rõ thì để rỗng ("" hoặc 0), không tự đoán. Bỏ qua SĐT của tiệm: 0981308308, 0909067474.';
+const SLIP_VISION = ['@cf/mistralai/mistral-small-3.1-24b-instruct', '@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-3-12b-it'];
 const SHOP_PHONES = ['0981308308', '0909067474'];
 
 function b64(buf) {
@@ -933,7 +938,7 @@ function imageUrl(msg) {
 }
 
 // Đọc phiếu bằng AI: Claude nếu có ANTHROPIC_API_KEY, không thì Workers AI. Trả về object như SLIP_PROMPT hoặc null.
-async function readSlip(env, { text, image }) {
+async function readSlip(env, { text, image, models: only }) {
   let img = null;
   const du = image && String(image).match(/^data:(image\/[\w+.-]+);base64,(.+)$/);
   if (du) img = { type: du[1], data: du[2] };
@@ -956,7 +961,7 @@ async function readSlip(env, { text, image }) {
     outs.push(j && j.content ? j.content.map((c) => c.text || '').join('') : '');
   }
   if (!parseSlip(outs[0]) && env.AI) {
-    const models = img ? ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-3-12b-it'] : ['@cf/meta/llama-3.3-70b-instruct-fp8-fast'];
+    const models = only || (img ? SLIP_VISION : ['@cf/meta/llama-3.3-70b-instruct-fp8-fast']);
     for (const model of models) {
       try {
         const content = img ? [{ type: 'text', text: ask }, { type: 'image_url', image_url: { url: `data:${img.type};base64,${img.data}` } }] : ask;
@@ -1817,7 +1822,7 @@ async function onAdminApi(request, env) {
     }
     // Thử đọc phiếu (ảnh qua url hoặc chữ), không gửi gì cho khách
     case 'readSlip': {
-      const o = await readSlip(env, { text: d.text || '', image: d.url || '' }).catch((e) => ({ error: e.message }));
+      const o = await readSlip(env, { text: d.text || '', image: d.url || '', models: d.models }).catch((e) => ({ error: e.message }));
       return json({ ok: true, read: o, cmd: o && !o.error ? slipCommand(o) : null, last: await env.DB.get('dbg:owner', 'json') });
     }
     case 'stopPromo':
