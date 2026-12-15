@@ -910,8 +910,127 @@ const OWNER_HELP =
   'Trang quản lý (soạn khuyến mãi, lời chúc sinh nhật): khanghuyapple-bot.crimson-recipe-0ba6.workers.dev/admin\n' +
   'Các tin báo đơn sẽ gửi về đây.';
 
-async function onOwner(env, chatId, text) {
+// --- Thầy gửi phiếu mua/sửa máy (ảnh chụp phiếu, hoặc tin chữ) => bot tự đọc, soạn phiếu bảo hành gửi khách ---
+const SLIP_PROMPT =
+  'Đây là phiếu mua máy hoặc phiếu sửa máy (có thể viết tay) của tiệm điện thoại Khang Huy Apple. ' +
+  'Đọc phiếu và chỉ trả về 1 JSON, không viết gì thêm:\n' +
+  '{"loai":"mua" hoặc "sua","ten":"tên khách","sdt":"SĐT khách","may":"tên máy, VD iPhone 15 Pro Max 256GB","imei":"IMEI 15 số","noidung":"việc đã sửa, VD Thay pin (để rỗng nếu là phiếu mua)","thang":số tháng bảo hành}\n' +
+  'Mục nào không có hoặc không đọc rõ thì để rỗng ("" hoặc 0), không tự đoán. Bỏ qua SĐT của tiệm: 0981308308, 0909067474.';
+const SHOP_PHONES = ['0981308308', '0909067474'];
+
+function b64(buf) {
+  const a = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+// Link ảnh trong tin Zalo Bot (tên trường tùy loại tin)
+function imageUrl(msg) {
+  if (!msg) return '';
+  const u = msg.photo_url || msg.image_url || msg.photo || msg.url || (msg.attachments && msg.attachments[0] && (msg.attachments[0].url || (msg.attachments[0].payload || {}).url));
+  return typeof u === 'string' && /^https?:\/\//.test(u) ? u : '';
+}
+
+// Đọc phiếu bằng AI: Claude nếu có ANTHROPIC_API_KEY, không thì Workers AI. Trả về object như SLIP_PROMPT hoặc null.
+async function readSlip(env, { text, image }) {
+  let img = null;
+  if (image) {
+    const res = await fetch(image);
+    if (!res.ok) throw new Error(`Không tải được ảnh (${res.status})`);
+    const type = (res.headers.get('content-type') || 'image/jpeg').split(';')[0];
+    img = { type: /^image\//.test(type) ? type : 'image/jpeg', data: b64(await res.arrayBuffer()) };
+  }
+  const ask = SLIP_PROMPT + (text ? `\nThầy ghi kèm: ${text}` : '');
+  const outs = [];
+  if (env.ANTHROPIC_API_KEY) {
+    const content = img ? [{ type: 'image', source: { type: 'base64', media_type: img.type, data: img.data } }, { type: 'text', text: ask }] : ask;
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: env.AI_MODEL || 'claude-haiku-5-5', max_tokens: 400, messages: [{ role: 'user', content }] }),
+    });
+    const j = await r.json().catch(() => null);
+    outs.push(j && j.content ? j.content.map((c) => c.text || '').join('') : '');
+  }
+  if (!parseSlip(outs[0]) && env.AI) {
+    const models = img ? ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-3-12b-it'] : ['@cf/meta/llama-3.3-70b-instruct-fp8-fast'];
+    for (const model of models) {
+      try {
+        const content = img ? [{ type: 'text', text: ask }, { type: 'image_url', image_url: { url: `data:${img.type};base64,${img.data}` } }] : ask;
+        const j = await env.AI.run(model, { messages: [{ role: 'user', content }], max_tokens: 400 });
+        const out = j && (typeof j.response === 'string' ? j.response : JSON.stringify(j.response || ''));
+        outs.push(out);
+        if (parseSlip(out)) break;
+      } catch (e) {
+        console.error('readSlip', model, e);
+        outs.push(`ERR ${model}: ${e.message}`);
+      }
+    }
+  }
+  for (const o of outs) {
+    const p = parseSlip(o);
+    if (p) return p;
+  }
+  console.log('readSlip raw', JSON.stringify(outs).slice(0, 500));
+  return null;
+}
+
+function parseSlip(out) {
+  const m = String(out || '').match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try {
+    const o = JSON.parse(m[0]);
+    return o && typeof o === 'object' ? o : null;
+  } catch {
+    return null;
+  }
+}
+
+// Thông tin đọc được => lệnh /giao như thầy tự gõ. Thiếu SĐT hoặc tên máy => null.
+function slipCommand(o) {
+  const clean = (s) => String(s == null ? '' : s).replace(/[\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const phones = [];
+  String(o.sdt || '').replace(/(?<!\d)(?:\+?84|0)(?:[ .-]?\d){9}(?!\d)/g, (x) => phones.push(x.replace(/[^\d+]/g, '').replace(/^\+?84/, '0')));
+  const ph = phones.find((p) => !SHOP_PHONES.includes(p));
+  const may = clean(o.may);
+  if (!ph || !may) return null;
+  const buy = /mua|ban|bán/i.test(clean(o.loai));
+  const imei = (String(o.imei || '').replace(/\D/g, '').match(/\d{15}/) || [''])[0];
+  const job = buy ? `Mua ${may}` : `${clean(o.noidung) || 'Sửa máy'} ${may}`;
+  const name = clean(o.ten).replace(/^[\d+\s.-]+/, '');
+  const mo = Math.round(+o.thang) >= 1 && Math.round(+o.thang) <= 36 ? Math.round(+o.thang) : 0;
+  return `/giao ${name ? name + ' ' : ''}${ph} ${job}${imei ? ' imei ' + imei : ''}${mo ? ` ${mo}t` : ''}`;
+}
+
+async function onSlip(env, chatId, { text, image }) {
   const reply = (s) => send(env, chatId, s);
+  let o = null;
+  try {
+    o = await readSlip(env, { text, image });
+  } catch (e) {
+    return reply(`❌ ${e.message}. Thầy gửi lại ảnh, hoặc gõ: /giao Tên khách 0909123456 iPhone 13 thay pin 6t`);
+  }
+  const cmd = o && slipCommand(o);
+  if (!cmd) {
+    const seen = o ? `Em đọc được: ${[o.ten, o.sdt, o.may, o.noidung, o.imei].filter(Boolean).join(' | ') || '(trống)'}\n` : '';
+    return reply(`❌ Em chưa đọc rõ ${o && o.may ? 'SĐT khách' : 'SĐT khách hoặc tên máy'} trên phiếu.\n${seen}Thầy chụp rõ hơn, hoặc gõ: /giao Tên khách 0909123456 iPhone 13 thay pin 6t`);
+  }
+  await reply(`📄 Em đọc phiếu: ${cmd.replace(/^\/giao /, '')}`);
+  return onOwner(env, chatId, cmd);
+}
+
+async function onOwner(env, chatId, text, msg) {
+  const reply = (s) => send(env, chatId, s);
+  // Thầy gửi ảnh phiếu (chú thích nếu có thì đọc kèm)
+  const img = imageUrl(msg);
+  if (img) return onSlip(env, chatId, { text: (msg.caption || text || '').trim(), image: img });
+  // Thầy gửi phiếu bằng chữ, không gõ lệnh: có SĐT khách + tên máy => coi như /giao
+  if (text && !text.startsWith('/') && !/^\(?\s*\//.test(text) && findPhone(text) && (findDevice(norm(text)) || /(^| )(iphone|ipad|ip|samsung|ss|oppo|xiaomi|redmi|vivo|realme|watch|airpods?|macbook)( |$)/.test(norm(text)))) {
+    // Phiếu nhiều dòng có nhãn (Tên:, SĐT:, Máy:...) => nhờ AI tách; 1 dòng => đọc như /giao
+    if (/\n/.test(text.trim()) || /:/.test(text)) return onSlip(env, chatId, { text });
+    text = `/giao ${text}`;
+  }
   // Gõ trên điện thoại hay dính ngoặc, dấu + hoặc dấu phẩy: "(/giao+0937…, iPhone…" => "/giao 0937… iPhone…"
   text = text.replace(/^[\s("'“]+/, '').replace(/^\/giao[\s+:,]*/i, '/giao ').trim();
   // "/giao Thuý Trần - 0909067474 iPhone 15 Pro Max thay pin 12t": tách tên khách đứng trước SĐT
@@ -1429,7 +1548,11 @@ async function onUpdate(env, update) {
 
   if (isGroup(msg.chat)) return onGroup(env, msg, text);
 
-  if ((await adminIds(env)).includes(chatId)) return onOwner(env, chatId, text);
+  if ((await adminIds(env)).includes(chatId)) {
+    // Ghi lại tin không phải chữ của thầy (ảnh phiếu) để kiểm tra tên trường link ảnh
+    if (!text && env.DB) await env.DB.put('dbg:owner', JSON.stringify({ t: new Date().toISOString(), update }), { expirationTtl: 7 * 86400 });
+    return onOwner(env, chatId, text, msg);
+  }
 
   // Webhook OA không gửi tên khách: dùng tên đã lưu, để không xóa mất tên khi lưu lại khách
   const known = env.DB ? (await env.DB.getWithMetadata(`c:${chatId}`)).metadata : null;
@@ -1682,6 +1805,18 @@ async function onAdminApi(request, env) {
       const count = await startBroadcast(env, text);
       await notifyOwner(env, `📣 Trang quản lý vừa gửi khuyến mãi cho ${count} khách:\n\n${text.slice(0, 500)}`);
       return json({ ok: true, count });
+    }
+    // Sửa nội dung khuyến mãi bot dùng khi trả lời, không gửi lại cho khách
+    case 'setPromo': {
+      const text = String(d.text || '').trim();
+      if (!text) return json({ ok: false, error: 'Chưa có nội dung' }, 400);
+      await env.DB.put('promo', text);
+      return json({ ok: true });
+    }
+    // Thử đọc phiếu (ảnh qua url hoặc chữ), không gửi gì cho khách
+    case 'readSlip': {
+      const o = await readSlip(env, { text: d.text || '', image: d.url || '' }).catch((e) => ({ error: e.message }));
+      return json({ ok: true, read: o, cmd: o && !o.error ? slipCommand(o) : null, last: await env.DB.get('dbg:owner', 'json') });
     }
     case 'stopPromo':
       await env.DB.delete('promo');
